@@ -81,11 +81,17 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $kit = Join-Path $PWD 'lite-kit'
+          $project = Join-Path $PWD 'project'
           if (Test-Path $kit) { Remove-Item $kit -Recurse -Force }
           New-Item -ItemType Directory -Force $kit | Out-Null
-          robocopy (Join-Path $PWD 'project') $kit /E /XD node_modules target artifacts dist /XF '*.pyc' /NFL /NDL /NJH /NJS /NP /R:1 /W:1 | Out-Null
+          # Only exclude build output at the project root; crates under cargo-vendor may have src/target.
+          $rc = @($project, $kit, '/E', '/XF', '*.pyc', '/NFL', '/NDL', '/NJH', '/NJS', '/NP', '/R:1', '/W:1')
+          foreach ($ex in @('node_modules','scripts\node_modules','src-tauri\target','artifacts','dist')) {
+            $full = Join-Path $project $ex
+            if (Test-Path $full) { $rc += '/XD'; $rc += $full }
+          }
+          robocopy @rc | Out-Null
           if ($LASTEXITCODE -ge 8) { throw "Copy source failed: $LASTEXITCODE" }
-          Remove-Item "$kit\scripts\node_modules" -Recurse -Force -ErrorAction SilentlyContinue
           Remove-Item "$kit\.offline\npm-cache\_logs" -Recurse -Force -ErrorAction SilentlyContinue
           if (-not (Test-Path "$kit\docs\portable-dev-env.md")) { throw 'Docs missing in source kit' }
           Write-Output 'source copied'
