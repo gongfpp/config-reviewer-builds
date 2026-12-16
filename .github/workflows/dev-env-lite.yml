@@ -89,6 +89,7 @@ jobs:
           Remove-Item "$kit\.offline\npm-cache\_logs" -Recurse -Force -ErrorAction SilentlyContinue
           if (-not (Test-Path "$kit\docs\portable-dev-env.md")) { throw 'Docs missing in source kit' }
           Write-Output 'source copied'
+          exit 0
       - name: Add portable Node and Rust
         shell: pwsh
         run: |
@@ -128,6 +129,7 @@ jobs:
           robocopy "$rustPrep\tools\rust" $rustDest /E /NFL /NDL /NJH /NJS /NP /R:1 /W:1 | Out-Null
           if ($LASTEXITCODE -ge 8) { throw 'Rust copy failed' }
           Write-Output 'node and rust ready'
+          exit 0
       - name: Add portable MSVC and SDK
         shell: pwsh
         run: |
@@ -161,6 +163,7 @@ jobs:
           Copy-Item (Join-Path $kit 'docs\portable-dev-env.md') (Join-Path $kit '使用说明.md') -Force
           Copy-Item (Join-Path $kit 'docs\portable-dev-env-agent.md') (Join-Path $kit 'AGENTS.md') -Force
           Write-Output 'MSVC/SDK/docs ready'
+          exit 0
       - name: Test offline build with only the portable toolchain
         shell: pwsh
         working-directory: lite-kit
@@ -176,12 +179,14 @@ jobs:
           foreach ($p in @('node_modules','scripts\node_modules','src-tauri\target','artifacts','dist')) {
             if (Test-Path $p) { Remove-Item $p -Recurse -Force -ErrorAction SilentlyContinue }
           }
+          exit 0
       - name: Package lite kit and upload
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           python package-lite.py
           if ($LASTEXITCODE -ne 0) { throw 'Lite packaging failed' }
+          exit 0
       - uses: actions/upload-artifact@v4
         with:
           name: dev-env-lite
