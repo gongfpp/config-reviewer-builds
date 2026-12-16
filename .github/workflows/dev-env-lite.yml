@@ -31,6 +31,7 @@ jobs:
           SOURCE_ARCHIVE_KEY: ${{ secrets[inputs.source_key_secret || 'SOURCE_ARCHIVE_KEY'] }}
           SOURCE_ARCHIVE_SHA256: ${{ secrets[inputs.source_hash_secret || 'SOURCE_ARCHIVE_SHA256'] }}
         run: |
+          $ErrorActionPreference = 'Stop'
           gh release download $env:SOURCE_TAG --repo gongfpp/config-reviewer-builds --pattern source.enc --dir .
           if ($LASTEXITCODE -ne 0) { throw 'Source download failed' }
           python -m pip install --quiet cryptography
@@ -44,6 +45,7 @@ jobs:
         shell: pwsh
         working-directory: project
         run: |
+          $ErrorActionPreference = 'Stop'
           npm ci --cache .offline/npm-cache --no-audit --fund=false
           if ($LASTEXITCODE -ne 0) { throw 'Cannot prime app npm cache' }
           npm install --prefix scripts --cache .offline/npm-cache --ignore-scripts --no-audit --fund=false
@@ -62,7 +64,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $vs = Join-Path $env:RUNNER_TEMP 'vs_buildtools.exe'
-          curl.exe -sSL --fail --retry 4 -o $vs 'https://aka.ms/vs/17/release/vs_buildtools.exe'
+          curl.exe -sSL --fail --retry 4 --max-time 600 -o $vs 'https://aka.ms/vs/17/release/vs_buildtools.exe'
           if ($LASTEXITCODE -ne 0) { throw 'vs_buildtools download failed' }
           $sig = Get-AuthenticodeSignature $vs
           if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'Microsoft Corporation') { throw 'Invalid vs_buildtools signature' }
@@ -73,75 +75,92 @@ jobs:
           $cl = Get-ChildItem 'C:\MsvcLite\VC\Tools\MSVC' -Directory -ErrorAction SilentlyContinue | ForEach-Object { Join-Path $_.FullName 'bin\Hostx64\x64\cl.exe' } | Where-Object { Test-Path $_ } | Select-Object -First 1
           if (-not $cl) { throw 'MSVC cl.exe missing after installation' }
           if (-not (Test-Path 'C:\Program Files (x86)\Windows Kits\10\Include\10.0.19041.0')) { throw 'Windows SDK 10.0.19041.0 missing after installation' }
-          Get-ChildItem 'C:\MsvcLite\VC\Tools\MSVC' | ForEach-Object { Write-Output "MSVC: $($_.Name)" }
           Write-Output "cl: $cl"
-      - name: Assemble portable lite kit
+      - name: Copy source into kit
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          $kit = Join-Path $PWD 'lite-kit'
+          if (Test-Path $kit) { Remove-Item $kit -Recurse -Force }
+          New-Item -ItemType Directory -Force $kit | Out-Null
+          robocopy (Join-Path $PWD 'project') $kit /E /XD node_modules target artifacts dist /XF '*.pyc' /NFL /NDL /NJH /NJS /NP /R:1 /W:1 | Out-Null
+          if ($LASTEXITCODE -ge 8) { throw "Copy source failed: $LASTEXITCODE" }
+          Remove-Item "$kit\scripts\node_modules" -Recurse -Force -ErrorAction SilentlyContinue
+          Remove-Item "$kit\.offline\npm-cache\_logs" -Recurse -Force -ErrorAction SilentlyContinue
+          if (-not (Test-Path "$kit\docs\portable-dev-env.md")) { throw 'Docs missing in source kit' }
+          Write-Output 'source copied'
+      - name: Add portable Node and Rust
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $kit = Join-Path $PWD 'lite-kit'
+          $dl = Join-Path $env:RUNNER_TEMP 'lite-downloads'
+          $null = New-Item -ItemType Directory -Force $dl
+          curl.exe -sSL --fail --retry 4 --max-time 600 -o "$dl\node.zip" 'https://nodejs.org/dist/v22.23.3/node-v22.23.3-win-x64.zip'
+          if ($LASTEXITCODE -ne 0) { throw 'Node download failed' }
+          curl.exe -sSL --fail --retry 4 --max-time 60 -o "$dl\node-SHASUMS256.txt" 'https://nodejs.org/dist/v22.23.3/SHASUMS256.txt'
+          $nodeHash = ((Get-Content "$dl\node-SHASUMS256.txt" | Where-Object { $_ -match '  node-v22.23.3-win-x64.zip$' }) -split '\s+')[0]
+          if (-not $nodeHash -or (Get-FileHash "$dl\node.zip" -Algorithm SHA256).Hash -ne $nodeHash) { throw 'Node checksum mismatch' }
+          $rustUrl = 'https://static.rust-lang.org/dist/rust-1.99.0-x86_64-pc-windows-msvc.tar.xz'
+          curl.exe -sSL --fail --retry 4 --max-time 600 -o "$dl\rust.tar.xz" $rustUrl
+          if ($LASTEXITCODE -ne 0) { throw 'Rust download failed' }
+          curl.exe -sSL --fail --retry 4 --max-time 60 -o "$dl\rust.sha256" "$rustUrl.sha256"
+          $rustHash = ((Get-Content "$dl\rust.sha256") -split '\s+')[0]
+          if (-not $rustHash -or (Get-FileHash "$dl\rust.tar.xz" -Algorithm SHA256).Hash -ne $rustHash) { throw 'Rust checksum mismatch' }
+          Write-Output 'downloads verified'
+          $extract = Join-Path $env:RUNNER_TEMP 'node-extracted'
+          if (Test-Path $extract) { Remove-Item $extract -Recurse -Force }
+          Expand-Archive "$dl\node.zip" $extract -Force
+          $nodeDest = Join-Path $kit 'tools\node'
+          robocopy "$extract\node-v22.23.3-win-x64" $nodeDest /E /NFL /NDL /NJH /NJS /NP /R:1 /W:1 | Out-Null
+          if ($LASTEXITCODE -ge 8) { throw 'Node copy failed' }
+          $rustPrep = Join-Path $env:RUNNER_TEMP 'rust-prep'
+          if (Test-Path $rustPrep) { Remove-Item $rustPrep -Recurse -Force }
+          $null = New-Item -ItemType Directory -Force "$rustPrep\downloads"
+          Copy-Item "$dl\rust.tar.xz" "$rustPrep\downloads\rust.tar.xz"
+          $repo = $PWD.Path
+          Push-Location $rustPrep
           try {
-            function Copy-Tree([string]$Source, [string]$Dest) {
-              if (-not (Test-Path -LiteralPath $Source)) { throw "Copy source missing: $Source" }
-              $null = New-Item -ItemType Directory -Force $Dest
-              robocopy $Source $Dest /E /NFL /NDL /NJH /NJS /NP /R:1 /W:1 | Out-Host
-              $code = $LASTEXITCODE
-              if ($code -ge 8) { throw "robocopy failed ($code): $Source -> $Dest" }
-              Write-Output "copied: $Source -> $Dest"
-            }
-            $project = Join-Path $PWD 'project'
-            $kit = Join-Path $PWD 'lite-kit'
-            if (Test-Path $kit) { Remove-Item $kit -Recurse -Force }
-            $null = New-Item -ItemType Directory -Force $kit
-            Copy-Tree $project $kit
-            if (Test-Path "$kit\scripts\node_modules") { Remove-Item "$kit\scripts\node_modules" -Recurse -Force }
-            if (Test-Path "$kit\.offline\npm-cache\_logs") { Remove-Item "$kit\.offline\npm-cache\_logs" -Recurse -Force }
-            Write-Output "kit docs present: $(Test-Path (Join-Path $kit 'docs/portable-dev-env.md'))"
-            $dl = Join-Path $env:RUNNER_TEMP 'lite-downloads'
-            $null = New-Item -ItemType Directory -Force $dl
-            curl.exe -sSL --fail --retry 4 -o "$dl\node.zip" 'https://nodejs.org/dist/v22.23.3/node-v22.23.3-win-x64.zip'
-            if ($LASTEXITCODE -ne 0) { throw 'Node download failed' }
-            curl.exe -sSL --fail --retry 4 -o "$dl\node-SHASUMS256.txt" 'https://nodejs.org/dist/v22.23.3/SHASUMS256.txt'
-            $nodeHash = ((Get-Content "$dl\node-SHASUMS256.txt" | Where-Object { $_ -match '  node-v22.23.3-win-x64.zip$' }) -split '\s+')[0]
-            if (-not $nodeHash -or (Get-FileHash "$dl\node.zip" -Algorithm SHA256).Hash -ne $nodeHash) { throw 'Node checksum mismatch' }
-            $rustUrl = 'https://static.rust-lang.org/dist/rust-1.99.0-x86_64-pc-windows-msvc.tar.xz'
-            curl.exe -sSL --fail --retry 4 -o "$dl\rust.tar.xz" $rustUrl
-            if ($LASTEXITCODE -ne 0) { throw 'Rust download failed' }
-            curl.exe -sSL --fail --retry 4 -o "$dl\rust.sha256" "$rustUrl.sha256"
-            $rustHash = ((Get-Content "$dl\rust.sha256") -split '\s+')[0]
-            if (-not $rustHash -or (Get-FileHash "$dl\rust.tar.xz" -Algorithm SHA256).Hash -ne $rustHash) { throw 'Rust checksum mismatch' }
-            Write-Output 'downloads verified'
-            Expand-Archive "$dl\node.zip" "$env:RUNNER_TEMP\node-extracted" -Force
-            Copy-Tree "$env:RUNNER_TEMP\node-extracted\node-v22.23.3-win-x64" "$kit\tools\node"
-            $rustPrep = "$env:RUNNER_TEMP\rust-prep"
-            if (Test-Path $rustPrep) { Remove-Item $rustPrep -Recurse -Force }
-            $null = New-Item -ItemType Directory -Force "$rustPrep\downloads"
-            Copy-Item "$dl\rust.tar.xz" "$rustPrep\downloads\rust.tar.xz"
-            $repo = $PWD.Path
-            Push-Location $rustPrep
-            try {
-              python (Join-Path $repo 'extract-rust.py')
-              if ($LASTEXITCODE -ne 0) { throw 'Rust extraction failed' }
-            } finally { Pop-Location }
-            Copy-Tree "$rustPrep\tools\rust" "$kit\tools\rust"
-            $msvcDir = Get-ChildItem 'C:\MsvcLite\VC\Tools\MSVC' -Directory | Sort-Object Name -Descending | Select-Object -First 1
-            if (-not $msvcDir) { throw 'MSVC directory missing' }
-            Write-Output "MSVC dir: $($msvcDir.FullName)"
-            Copy-Tree "$($msvcDir.FullName)\bin\Hostx64\x64" "$kit\tools\msvc\bin"
-            Copy-Tree "$($msvcDir.FullName)\include" "$kit\tools\msvc\include"
-            Copy-Tree "$($msvcDir.FullName)\lib\x64" "$kit\tools\msvc\lib"
-            $sdk = 'C:\Program Files (x86)\Windows Kits\10'
-            Write-Output "sdk include: $(Test-Path "$sdk\Include\10.0.19041.0"); sdk lib: $(Test-Path "$sdk\Lib\10.0.19041.0"); sdk bin: $(Test-Path "$sdk\bin\10.0.19041.0\x64")"
-            Copy-Tree "$sdk\Include\10.0.19041.0" "$kit\tools\msvc\sdk\include"
-            Copy-Tree "$sdk\Lib\10.0.19041.0" "$kit\tools\msvc\sdk\lib"
-            if (Test-Path "$sdk\bin\10.0.19041.0\x64") { Copy-Tree "$sdk\bin\10.0.19041.0\x64" "$kit\tools\msvc\sdk\bin\10.0.19041.0\x64" } else { Write-Output 'SDK bin x64 missing; will inspect binaries' }
-            $doc = Join-Path $kit 'docs/portable-dev-env.md'
-            if (Test-Path $doc) { Copy-Item $doc (Join-Path $kit '使用说明.md') -Force; Write-Output 'copied 使用说明.md' } else { throw "Missing doc $doc" }
-            $agent = Join-Path $kit 'docs/portable-dev-env-agent.md'
-            if (Test-Path $agent) { Copy-Item $agent (Join-Path $kit 'AGENTS.md') -Force; Write-Output 'copied AGENTS.md' } else { throw "Missing doc $agent" }
-          } catch {
-            Write-Output "ASSEMBLE FAILED: $($_.Exception.Message)"
-            throw
+            python (Join-Path $repo 'extract-rust-lite.py')
+            if ($LASTEXITCODE -ne 0) { throw 'Rust extraction failed' }
+          } finally { Pop-Location }
+          $rustDest = Join-Path $kit 'tools\rust'
+          robocopy "$rustPrep\tools\rust" $rustDest /E /NFL /NDL /NJH /NJS /NP /R:1 /W:1 | Out-Null
+          if ($LASTEXITCODE -ge 8) { throw 'Rust copy failed' }
+          Write-Output 'node and rust ready'
+      - name: Add portable MSVC and SDK
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $kit = Join-Path $PWD 'lite-kit'
+          $msvcDir = Get-ChildItem 'C:\MsvcLite\VC\Tools\MSVC' -Directory | Sort-Object Name -Descending | Select-Object -First 1
+          if (-not $msvcDir) { throw 'MSVC directory missing' }
+          Write-Output "MSVC: $($msvcDir.FullName)"
+          function Copy-Dir([string]$Source, [string]$Dest) {
+            if (-not (Test-Path -LiteralPath $Source)) { throw "Missing directory: $Source" }
+            $null = New-Item -ItemType Directory -Force $Dest
+            robocopy $Source $Dest /E /NFL /NDL /NJH /NJS /NP /R:1 /W:1 | Out-Null
+            if ($LASTEXITCODE -ge 8) { throw "robocopy failed ($LASTEXITCODE): $Source -> $Dest" }
+            Write-Output "copied $Source"
           }
+          $msvcOut = Join-Path $kit 'tools\msvc'
+          Copy-Dir "$($msvcDir.FullName)\bin\Hostx64\x64" "$msvcOut\bin"
+          Copy-Dir "$($msvcDir.FullName)\include" "$msvcOut\include"
+          Copy-Dir "$($msvcDir.FullName)\lib\x64" "$msvcOut\lib"
+          $sdk = 'C:\Program Files (x86)\Windows Kits\10'
+          foreach ($sub in @('ucrt','shared','um','winrt')) {
+            $sdkInc = Join-Path $sdk "Include\10.0.19041.0\$sub"
+            if (Test-Path $sdkInc) { Copy-Dir $sdkInc "$msvcOut\sdk\include\$sub" }
+          }
+          foreach ($sub in @('um\x64','ucrt\x64')) {
+            $sdkLib = Join-Path $sdk "Lib\10.0.19041.0\$sub"
+            Copy-Dir $sdkLib "$msvcOut\sdk\lib\$sub"
+          }
+          $sdkBin = Join-Path $sdk 'bin\10.0.19041.0\x64'
+          if (Test-Path $sdkBin) { Copy-Dir $sdkBin "$msvcOut\sdk\bin\10.0.19041.0\x64" }
+          Copy-Item (Join-Path $kit 'docs\portable-dev-env.md') (Join-Path $kit '使用说明.md') -Force
+          Copy-Item (Join-Path $kit 'docs\portable-dev-env-agent.md') (Join-Path $kit 'AGENTS.md') -Force
+          Write-Output 'MSVC/SDK/docs ready'
       - name: Test offline build with only the portable toolchain
         shell: pwsh
         working-directory: lite-kit
@@ -154,12 +173,13 @@ jobs:
           Write-Output "cargo: $(& cargo.exe --version)"
           Write-Output "rustc: $(& rustc.exe --version)"
           Write-Output "cl: $(& cl.exe 2>&1 | Select-Object -First 1)"
-          foreach ($p in @('node_modules','scripts\node_modules','src-tauri\target','artifacts')) {
-            if (Test-Path $p) { Remove-Item $p -Recurse -Force }
+          foreach ($p in @('node_modules','scripts\node_modules','src-tauri\target','artifacts','dist')) {
+            if (Test-Path $p) { Remove-Item $p -Recurse -Force -ErrorAction SilentlyContinue }
           }
       - name: Package lite kit and upload
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
           python package-lite.py
           if ($LASTEXITCODE -ne 0) { throw 'Lite packaging failed' }
       - uses: actions/upload-artifact@v4
