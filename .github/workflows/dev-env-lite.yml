@@ -1,0 +1,158 @@
+name: dev-env-lite
+on:
+  workflow_dispatch:
+    inputs:
+      source_tag:
+        description: Encrypted private source release tag
+        required: true
+      source_key_secret:
+        description: Optional isolated source key secret name
+        required: false
+      source_hash_secret:
+        description: Optional isolated source checksum secret name
+        required: false
+jobs:
+  lite:
+    runs-on: windows-2022
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Download and decrypt source
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_TAG: ${{ inputs.source_tag }}
+          SOURCE_ARCHIVE_KEY: ${{ secrets[inputs.source_key_secret || 'SOURCE_ARCHIVE_KEY'] }}
+          SOURCE_ARCHIVE_SHA256: ${{ secrets[inputs.source_hash_secret || 'SOURCE_ARCHIVE_SHA256'] }}
+        run: |
+          gh release download $env:SOURCE_TAG --repo gongfpp/config-reviewer-builds --pattern source.enc --dir .
+          if ($LASTEXITCODE -ne 0) { throw 'Source download failed' }
+          python -m pip install --quiet cryptography
+          python decrypt-source.py
+          if ($LASTEXITCODE -ne 0) { throw 'Source decrypt failed' }
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Prime npm cache and Cargo vendor
+        shell: pwsh
+        working-directory: project
+        run: |
+          npm ci --cache .offline/npm-cache --no-audit --fund=false
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot prime app npm cache' }
+          npm install --prefix scripts --cache .offline/npm-cache --ignore-scripts --no-audit --fund=false
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot prime QA npm cache' }
+          cargo vendor --locked --versioned-dirs --manifest-path src-tauri/Cargo.toml .offline/cargo-vendor | Out-Host
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot vendor Cargo packages' }
+          Add-Content .cargo/config.toml @'
+          
+          [source.crates-io]
+          replace-with = "vendored-sources"
+          [source.vendored-sources]
+          directory = ".offline/cargo-vendor"
+          '@
+      - name: Install minimal MSVC Build Tools
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vs = Join-Path $env:RUNNER_TEMP 'vs_buildtools.exe'
+          curl.exe -sSL --fail --retry 4 -o $vs 'https://aka.ms/vs/17/release/vs_buildtools.exe'
+          if ($LASTEXITCODE -ne 0) { throw 'vs_buildtools download failed' }
+          $sig = Get-AuthenticodeSignature $vs
+          if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'Microsoft Corporation') { throw 'Invalid vs_buildtools signature' }
+          $arguments = @('--quiet','--wait','--norestart','--nocache','--installPath','C:\MsvcLite','--add','Microsoft.VisualStudio.Component.VC.Tools.x86.x64','--add','Microsoft.VisualStudio.Component.Windows10SDK.19041','--addProductLang','en-US')
+          $process = Start-Process -FilePath $vs -ArgumentList $arguments -Wait -PassThru
+          Write-Output "vs_buildtools exit: $($process.ExitCode)"
+          if ($process.ExitCode -notin @(0,3010,1641)) { throw "VS Build Tools install failed: $($process.ExitCode)" }
+          $cl = Get-ChildItem 'C:\MsvcLite\VC\Tools\MSVC' -Directory -ErrorAction SilentlyContinue | ForEach-Object { Join-Path $_.FullName 'bin\Hostx64\x64\cl.exe' } | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $cl) { throw 'MSVC cl.exe missing after installation' }
+          if (-not (Test-Path 'C:\Program Files (x86)\Windows Kits\10\Include\10.0.19041.0')) { throw 'Windows SDK 10.0.19041.0 missing after installation' }
+          Get-ChildItem 'C:\MsvcLite\VC\Tools\MSVC' | ForEach-Object { Write-Output "MSVC: $($_.Name)" }
+          Write-Output "cl: $cl"
+      - name: Assemble portable lite kit
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          function Copy-Tree([string]$Source, [string]$Dest) {
+            $null = New-Item -ItemType Directory -Force $Dest
+            robocopy $Source $Dest /E /NFL /NDL /NJH /NJS /NP | Out-Host
+            if ($LASTEXITCODE -ge 8) { throw "robocopy failed ($LASTEXITCODE): $Source -> $Dest" }
+          }
+          $project = Join-Path $PWD 'project'
+          $kit = Join-Path $PWD 'lite-kit'
+          if (Test-Path $kit) { Remove-Item $kit -Recurse -Force }
+          $null = New-Item -ItemType Directory -Force $kit
+          robocopy $project $kit /E /XD node_modules target artifacts dist /XF '*.pyc' /NFL /NDL /NJH /NJS /NP | Out-Host
+          if ($LASTEXITCODE -ge 8) { throw 'project copy failed' }
+          if (Test-Path "$kit\scripts\node_modules") { Remove-Item "$kit\scripts\node_modules" -Recurse -Force }
+          if (Test-Path "$kit\.offline\npm-cache\_logs") { Remove-Item "$kit\.offline\npm-cache\_logs" -Recurse -Force }
+          $dl = Join-Path $env:RUNNER_TEMP 'lite-downloads'
+          $null = New-Item -ItemType Directory -Force $dl
+          curl.exe -sSL --fail --retry 4 -o "$dl\node.zip" 'https://nodejs.org/dist/v22.23.3/node-v22.23.3-win-x64.zip'
+          if ($LASTEXITCODE -ne 0) { throw 'Node download failed' }
+          curl.exe -sSL --fail --retry 4 -o "$dl\node-SHASUMS256.txt" 'https://nodejs.org/dist/v22.23.3/SHASUMS256.txt'
+          $nodeHash = ((Get-Content "$dl\node-SHASUMS256.txt" | Where-Object { $_ -match '  node-v22.23.3-win-x64.zip$' }) -split '\s+')[0]
+          if (-not $nodeHash -or (Get-FileHash "$dl\node.zip" -Algorithm SHA256).Hash -ne $nodeHash) { throw 'Node checksum mismatch' }
+          $rustUrl = 'https://static.rust-lang.org/dist/rust-1.99.0-x86_64-pc-windows-msvc.tar.xz'
+          curl.exe -sSL --fail --retry 4 -o "$dl\rust.tar.xz" $rustUrl
+          if ($LASTEXITCODE -ne 0) { throw 'Rust download failed' }
+          curl.exe -sSL --fail --retry 4 -o "$dl\rust.sha256" "$rustUrl.sha256"
+          $rustHash = ((Get-Content "$dl\rust.sha256") -split '\s+')[0]
+          if (-not $rustHash -or (Get-FileHash "$dl\rust.tar.xz" -Algorithm SHA256).Hash -ne $rustHash) { throw 'Rust checksum mismatch' }
+          Expand-Archive "$dl\node.zip" "$env:RUNNER_TEMP\node-extracted" -Force
+          Copy-Tree "$env:RUNNER_TEMP\node-extracted\node-v22.23.3-win-x64" "$kit\tools\node"
+          $rustPrep = "$env:RUNNER_TEMP\rust-prep"
+          if (Test-Path $rustPrep) { Remove-Item $rustPrep -Recurse -Force }
+          $null = New-Item -ItemType Directory -Force "$rustPrep\downloads"
+          Copy-Item "$dl\rust.tar.xz" "$rustPrep\downloads\rust.tar.xz"
+          $repo = $PWD.Path
+          Push-Location $rustPrep
+          try {
+            python (Join-Path $repo 'extract-rust.py')
+            if ($LASTEXITCODE -ne 0) { throw 'Rust extraction failed' }
+          } finally { Pop-Location }
+          Copy-Tree "$rustPrep\tools\rust" "$kit\tools\rust"
+          $msvcDir = Get-ChildItem 'C:\MsvcLite\VC\Tools\MSVC' -Directory | Sort-Object Name -Descending | Select-Object -First 1
+          if (-not $msvcDir) { throw 'MSVC directory missing' }
+          Copy-Tree "$($msvcDir.FullName)\bin\Hostx64\x64" "$kit\tools\msvc\bin"
+          Copy-Tree "$($msvcDir.FullName)\include" "$kit\tools\msvc\include"
+          Copy-Tree "$($msvcDir.FullName)\lib\x64" "$kit\tools\msvc\lib"
+          $sdk = 'C:\Program Files (x86)\Windows Kits\10'
+          Copy-Tree "$sdk\Include\10.0.19041.0" "$kit\tools\msvc\sdk\include"
+          Copy-Tree "$sdk\Lib\10.0.19041.0" "$kit\tools\msvc\sdk\lib"
+          Copy-Tree "$sdk\bin\10.0.19041.0\x64" "$kit\tools\msvc\sdk\bin\10.0.19041.0\x64"
+          Copy-Item "$kit\docs\portable-dev-env.md" "$kit\使用说明.md" -Force
+          Copy-Item "$kit\docs\portable-dev-env-agent.md" "$kit\AGENTS.md" -Force
+      - name: Test offline build with only the portable toolchain
+        shell: pwsh
+        working-directory: lite-kit
+        run: |
+          $ErrorActionPreference = 'Stop'
+          powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-and-run.ps1 -Test
+          if ($LASTEXITCODE -ne 0) { throw "Offline build failed: $LASTEXITCODE" }
+          . .\scripts\enter-portable-env.ps1
+          Write-Output "node: $(& node.exe -v)"
+          Write-Output "cargo: $(& cargo.exe --version)"
+          Write-Output "rustc: $(& rustc.exe --version)"
+          Write-Output "cl: $(& cl.exe 2>&1 | Select-Object -First 1)"
+          foreach ($p in @('node_modules','scripts\node_modules','src-tauri\target','artifacts')) {
+            if (Test-Path $p) { Remove-Item $p -Recurse -Force }
+          }
+      - name: Package lite kit and upload
+        shell: pwsh
+        run: |
+          python package-lite.py
+          if ($LASTEXITCODE -ne 0) { throw 'Lite packaging failed' }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dev-env-lite
+          path: |
+            artifacts/ConfigReviewer-*-windows-x64-dev-env-lite.zip
+            artifacts/ConfigReviewer-*-windows-x64-dev-env-lite.zip.sha256.txt
+          if-no-files-found: error
